@@ -1,295 +1,117 @@
 <table width="100%">
   <tr>
     <td align="center" width="300">
-      <img src="graphics/icon200.png" alt="OrthoRoute Logo" width="200" />
+      <img src="graphics/icon200.png" alt="GPU-BlazeRoute Logo" width="200" />
     </td>
     <td align="left">
-      <h2>OrthoRoute - GPU Accelerated Autorouting for KiCad</h2>
-      <p><strong>OrthoRoute is a GPU-accelerated PCB autorouter designed specifically for a narrow class of extremely large, dense, highly regular multilayer backplanes and BGA escape patterns. It uses a Manhattan lattice and the PathFinder algorithm to route designs with thousands of nets. It is not a general-purpose PCB autorouter.</strong></p>
-      <p><em>Orthogonal! Non-trivial! Runs on GPUs! I live in San Francisco!</em></p>
-      <p><em>Never trust the autorouter, but at least this one is fast. </em></p>
+      <h2>GPU-BlazeRoute - A General-Purpose GPU-Accelerated Autorouter for KiCad</h2>
+      <p><strong>GPU-BlazeRoute is a fork of <a href="https://github.com/bbenchoff/OrthoRoute">bbenchoff/OrthoRoute</a>, repurposed to route ordinary two-layer PCBs instead of OrthoRoute's original narrow target of huge backplanes and BGA escape patterns. It reuses OrthoRoute's CUDA/CuPy GPU engine and PathFinder negotiated-congestion algorithm, but runs them over a plain, unconstrained grid graph instead of a fixed Manhattan lattice.</strong></p>
     </td>
   </tr>
 </table>
 
-> [!CAUTION]
-> **OrthoRoute is not a general-purpose PCB autorouter.**
+> [!NOTE]
+> **This is a work in progress, not a finished autorouter.**
 >
-> OrthoRoute is designed for a narrow class of extremely large, dense, highly
-> regular multilayer backplanes and BGA escape patterns. It is useful to about
-> five people on the planet, and you probably aren't one of them. For a 
-> conventional PCB, use something else.
->
-> In *[PCBWorld: A Benchmark Environment for Engine-Grounded PCB Design
-> Automation](https://arxiv.org/abs/2607.05915)*, Song et al. benchmarked
-> OrthoRoute against Freerouting, KiCadRoutingTools, and several learned routing
-> agents on synthetic and open-source PCB datasets.[^pcbworld]
->
-> * On the synthetic D2 dataset, OrthoRoute achieved a **1% clean-pass rate**
->   and **30% routability**.
-> * On D3-A, a set of 99 open-source boards, it achieved a **2% clean-pass
->   rate** and **51% routability**.
-> * Freerouting and KiCadRoutingTools performed dramatically better on both
->   datasets.
->
-> The benchmark used small, ordinary boards and OrthoRoute's upstream defaults;
-> it did not test OrthoRoute's intended thousands-net backplane workload. It
-> nevertheless demonstrates that OrthoRoute is a terrible default choice for
-> ordinary PCB autorouting.
+> A first end-to-end route has been produced and verified on a small real
+> test board, but the output is not yet DRC-clean and the fast GPU pathfinding
+> path is not yet working (see [Status](#status) below). Treat this as an
+> active prototype, not something to route a real board you intend to
+> fabricate with yet.
 
-[^pcbworld]: Hyungseok Song et al., “[PCBWorld: A Benchmark Environment for
-Engine-Grounded PCB Design Automation](https://arxiv.org/abs/2607.05915),”
-*arXiv preprint* arXiv:2607.05915, 2026, Table 3 and Appendix K.5.
+## Why this fork exists
 
-A much more comprehensive explanation of the _WHY_ and _HOW_ of this repository is available on the [build log for this project](https://bbenchoff.github.io/pages/OrthoRoute.html).
+OrthoRoute's own README is explicit that it is **not** a general-purpose
+autorouter: it's built for a narrow class of enormous, highly regular
+backplanes and BGA escape patterns, routed on a fixed "Manhattan lattice"
+(horizontal traces on one layer, vertical on the next). The
+[PCBWorld benchmark](https://arxiv.org/abs/2607.05915) backs this up directly:
+on 99 ordinary open-source boards, upstream OrthoRoute gets only a **2%
+clean-pass rate**, far behind Freerouting.
 
-## Videos
+At the same time, KiCad's own built-in/Freerouting-based autorouting has felt
+increasingly unreliable after recent updates, and this machine has a far
+stronger GPU than CPU. That's the gap this fork tries to close: keep
+OrthoRoute's actual engineering win — a real CUDA-accelerated parallel
+Dijkstra/PathFinder implementation — but drive it from a general grid graph
+built straight from any `.kicad_pcb` board outline and pad layout, the way
+Freerouting targets any board rather than one fixed topology.
 
-<table>
-  <tr>
-    <td align="center" width="33%">
-      <a href="https://www.youtube.com/watch?v=KXxxNQPTagA">
-        <img src="https://img.youtube.com/vi/KXxxNQPTagA/maxresdefault.jpg" alt="OrthoRoute Overview" width="100%"/>
-        <br/>
-        <b>OrthoRoute Overview</b>
-      </a>
-    </td>
-    <td align="center" width="33%">
-      <a href="https://www.youtube.com/watch?v=P8Wsej71XAQ">
-        <img src="https://img.youtube.com/vi/P8Wsej71XAQ/maxresdefault.jpg" alt="Algorithm Demonstration" width="100%"/>
-        <br/>
-        <b>Algorithm Demonstration</b>
-      </a>
-    </td>
-    <td align="center" width="33%">
-      <a href="https://www.youtube.com/watch?v=j_XJNxEXXkQ">
-        <img src="https://img.youtube.com/vi/j_XJNxEXXkQ/maxresdefault.jpg" alt="PathFinder Net Tour" width="100%"/>
-        <br/>
-        <b>PathFinder Net Tour</b>
-      </a>
-    </td>
-  </tr>
-</table>
+## How it works
 
-## What Is Orthoroute?
+The new code lives entirely under
+[`orthoroute/algorithms/general2layer/`](orthoroute/algorithms/general2layer/)
+and does not touch OrthoRoute's original Manhattan-lattice routing path:
 
-OrthoRoute is a KiCad autorouter for _exceptionally large_ or _very complex_ backplane designs and BGA escape patterns. The simplified idea behind this algorithm is, "put all your parts on the top layer, and on layers below that, create a grid of traces. Only horizontal traces on layer 1, only vertical traces on layer 2, and continue like that for all the other layers. Route through this 'Manhattan grid' of traces with blind and buried vias".
+- **`kicad_board.py`** — reads a `.kicad_pcb` file with OrthoRoute's existing
+  generic S-expression parser (`orthoroute/infrastructure/kicad/sexpr.py`) and
+  extracts the board outline, pads, and net names.
+- **`grid_graph.py`** — builds a uniform 2-layer (F.Cu/B.Cu) grid over the
+  board outline at a configurable pitch, 4-connected within each layer plus
+  one via edge per cell between layers, encoded as a CSR
+  (compressed-sparse-row) graph — the same representation OrthoRoute's GPU
+  engine already expects.
+- **`pathfinder_router.py`** — runs the classic
+  [PathFinder](https://dl.acm.org/doi/10.1145/201310.201328) negotiated-congestion
+  loop (route all nets, raise the cost of overused edges, repeat until nothing
+  is shared) on top of OrthoRoute's own `CUDADijkstra` GPU engine
+  (`orthoroute/algorithms/manhattan/pathfinder/cuda_dijkstra.py`), with a
+  CPU fallback when no CUDA GPU is available. Per-net legality (don't route
+  through another net's pad) is applied as a dynamic cost penalty per query
+  rather than baked into the graph, so one shared CSR graph serves every net
+  and every PathFinder iteration.
+- **`emit_tracks.py`** — converts routed grid paths back into real KiCad
+  `(segment ...)` / `(via ...)` S-expressions and writes them into a copy of
+  the original board file.
+- **`route_board_cli.py`** — ties the above into a single command:
 
-The algorithm used for this autorouter is [PathFinder: a negotiation-based performance-driven router for FPGAs](https://dl.acm.org/doi/10.1145/201310.201328). My implementation of PathFinder treats the PCB as a graph: nodes are intersections on an x–y grid where vias can go, and edges are the segments between intersections where copper traces can run. Each edge and node is treated as a shared resource.
-
-PathFinder is iterative. In the first iteration, all nets (airwires) are routed _greedily_, without accounting for overuse of nodes or edges. Subsequent iterations account for congestion, increasing the “cost” of overused edges and ripping up the worst offenders to re-route them. Over time, the algorithm _converges_ to a PCB layout where no edge or node is over-subscribed by multiple nets.
-
-With this architecture -- the PathFinder algorithm on a very large graph, within the same order of magnitude of the largest FPGAs -- it makes sense to run the algorithm with GPU acceleration. There are a few factors that went into this decision:
-
-1. Everyone who's routing giant backplanes probably has a gaming PC. Or you can rent a GPU from whatever company is advertising on MUNI bus stops this month.
-2. The PathFinder algorithm requires hundreds of billions of calculations for every iteration, making single-core CPU computation glacially slow. 
-3. With CUDA, I can implement a SSSP (parallel Dijkstra) to find a path through a weighted graph very fast. 
-
-Note this is _not_ a fully parallel autorouter; in OrthoRoute, nets are still routed in sequence on a shared congestion map. The parallelism lives inside the shortest-path search: a CUDA SSSP (“parallel Dijkstra”) kernel makes each individual net’s pathfinding fast, but it doesn’t route many nets simultaneously.
-
-## Features
-
-- KiCad Integration: Built as a native KiCad plugin using the IPC API
-- GPU-Accelerated Routing: Uses CUDA/CuPy or Apple Silicon/Metal
-- Manhattan Routing: Specialized for orthogonal routing patterns (horizontal/vertical layer pairs)
-- Real-time Visualization: Interactive 2D board view with zoom, pan, and layer controls
-- Checkpoint system for instant resume after crashes (experimental)
-- Headless (Cloud) Routing: Rent an A100 GPU in some datacenter
-
-## Screenshots
-
-### Main Interface
-
-<div align="center">
-  <img src="graphics/screenshots/OrthoRouteLarge.png" alt="OrthoRoute Interface" width="800">
-  <br>
-  <em>OrthoRoute plugin showing a successful Manhattan route</em>
-</div>
-
-<div align="center">
-  <img src="graphics/screenshots/OrthorouteRouted.png" alt="Trace Pattern" width="800">
-  <br>
-  <em>A view of what the 'Manhattan Lattice' looks like in KiCad</em>
-</div>
-
-<div align="center">
-  <img src="graphics/screenshots/TestBackplane.png" alt="OrthoRoute Interface" width="800">
-  <br>
-  <em>OrthoRoute plugin showing a successful Manhattan route</em>
-</div>
-
-## Quick Start
-
-### Prerequisites
-- **KiCad 10.0+** with the API server enabled under Preferences → Plugins
-- An NVIDIA CUDA 12 GPU on Windows/Linux, or Apple Silicon on macOS
-- Enough accelerator memory for the board and routing grid
-
-### Installation Methods
-
-#### Install the KiCad package
-
-1. Download
-   [`OrthoRoute-1.0.0-KiCad-PCM.zip`](https://github.com/bbenchoff/OrthoRoute/releases/download/v1.0.0/OrthoRoute-1.0.0-KiCad-PCM.zip),
-   or build it from source using the instructions below.
-2. In KiCad 10, open **Plugin and Content Manager** and choose
-   **Install from File...**.
-3. Select the OrthoRoute PCM ZIP.
-4. Enable the API server under **Preferences > Plugins**.
-5. Restart PCB Editor and allow several minutes for KiCad to create
-   OrthoRoute's isolated Python environment and install its dependencies.
-6. Open a board and launch **OrthoRoute** from
-   **Tools > External Plugins**.
-
-#### Build the package from source
-
-Clone the repository and run the package builder:
-
-```bash
-git clone https://github.com/bbenchoff/OrthoRoute.git
-cd OrthoRoute
-python build.py
-```
-
-The builder creates:
-
-- `build/OrthoRoute-1.0.0-KiCad-PCM.zip` for KiCad 10's
-  **Install from File...** command
-- `build/OrthoRoute-1.0.0-KiCad-IPC.zip` for manual native-plugin installation
-
-Developers can build and deploy directly into their newest local KiCad
-installation:
-
-```bash
-python build.py --deploy
-```
-
-Use `python build.py --deploy --kicad-version 10.0` to target KiCad 10
-explicitly. Standalone development remains available with `python main.py`.
-
-## Will it work with _my_ GPU?
-
-As long as you have an NVIDIA card or Apple Silicon, yeah, probably. If it doesn't run on your card/computer, [open a new issue](https://github.com/bbenchoff/OrthoRoute/issues).
-
-**Important distinction:**
-- **VRAM usage** is determined by board dimensions, layers, and grid pitch (not net count)
-- **Routing time** is determined by number of nets
-- Example: 500 nets vs 8,000 nets on the same 200×200mm 20-layer board uses the **same VRAM** but takes **16x longer** to route
-
-**If you get "Out of Memory" errors:** Rent a GPU with more VRAM or use `--cpu-only` mode (slower but no memory limit).
-
-## Usage
-
-### GUI Mode (Recommended)
-1. **Open your PCB** in KiCad 10.0+ with the API server enabled
-2. **Launch OrthoRoute** from the PCB Editor toolbar
-3. **Route your nets** - OrthoRoute will automatically:
-   - Extract board data via KiCad IPC API
-   - Build 3D routing lattice (multi-layer Manhattan routing)
-   - Map pads to routing graph
-   - Route nets using GPU-accelerated PathFinder
-5. **Monitor progress** in the interactive PCB viewer
-6. **Review results** - tracks and vias are automatically added to KiCad
-
-### Standalone Mode (For Testing)
-```bash
-# Built-in acceptance test (synthetic board routing)
-python main.py --test-manhattan
-
-# Run regression tests
-pytest tests/                                    # All tests (unit + regression)
-pytest tests/regression/test_backplane.py -v    # Full regression suite (63 tests)
-pytest tests/unit/ -v                           # Unit tests only (167 tests)
-```
-
-**Note:** CLI mode (`python main.py cli board.kicad_pcb`) is designed for development/debugging and requires KiCad to be running with the board open in PCB Editor.
-
-### Cloud (Headless, Kicad-less) Mode
-Headless mode is designed for instances when you would like to route a board, but it won't fit in your GPU. This mode is actually several functions that allow for running a routing algorithm _without KiCad_.
-
-<div align="center">
-  <img src="graphics/CloudRoutingWorkflow.png" alt="Cloud Routing Workflow" width="400">
-  <br>
-  <em>Cloud routing workflow for running OrthoRoute on remote GPU instances</em>
-  <br>
-</div>
-
-The workflow is three steps. First, export the PCB from the OrthoRoute plugin
-1. Load a PCB in KiCad
-2. Run the OrthoRoute plugin
-3. Select `File -> Export PCB...` from the top menu
-4. Save this file (with `.ORP` extension) to disk
-
-Second, run OrthoRoute using the saved `.ORP` file:
   ```bash
-  python main.py headless <your-board>.ORP
-
-    Optional parameters:
-  python main.py headless <board>.ORP --max-iterations 200    # Set max iterations (default: 200)
-  python main.py headless <board>.ORP -o custom.ORS           # Specify output filename
-  python main.py headless <board>.ORP --use-gpu               # Force GPU mode
-  python main.py headless <board>.ORP --cpu-only              # Force CPU-only mode
+  export PYTHONPATH=/path/to/GPU-BlazeRoute
+  python3 orthoroute/algorithms/general2layer/route_board_cli.py \
+      board_in.kicad_pcb board_out.kicad_pcb --pitch 0.5
   ```
 
-Third, import the routing solution back into KiCad:
-1. In the OrthoRoute plugin, select `File -> Import Solution...` (or press Ctrl+I)
-2. Select the generated `.ORS` file
-3. Review the routing in the preview window
-4. Click "Apply to KiCad" to commit the traces and vias to your PCB
+## Status
 
-Typical use case: Cloud GPU routing
+**First real route: achieved.** On a small real test board (`ams1117`, 11
+pads / 3 nets, 30×25mm outline) at a 0.5mm grid pitch, the router built a
+7150-node / 35270-edge grid, ran OrthoRoute's real GPU Dijkstra engine, and
+the PathFinder loop converged after 7 iterations with zero overused edges —
+3 of 3 multi-pad nets routed, 8 point-to-point connections, in 456 seconds.
 
-Upload your .ORP file to a cloud GPU instance (Vast.ai, RunPod, etc.), run the routing there, then download the .ORS file back to your local machine for import. This allows routing large boards on powerful GPUs with more memory. Details on the file format are available [in the docs](docs/ORP_ORS_file_formats.md)
+**Known problems, measured, not assumed:**
 
-### Debug Mode & Logging
+- Running `kicad-cli pcb drc` on that routed output reports **78 violations**
+  (mostly `solder_mask_bridge` — the grid currently only enforces "don't share
+  a cell with another net's pad," not real copper-to-copper clearance between
+  different nets) and **6 unconnected items**. The grid graph needs a
+  clearance-aware cost model before this is usable on a real board.
+- OrthoRoute's documented "production", ~75-100x-faster GPU path,
+  `find_paths_on_rois`, turns out to have a latent, non-optional dependency on
+  Manhattan-lattice geometry (it divides by `Nx`, a lattice dimension that's
+  never set for a plain grid, raising `ZeroDivisionError`). The router
+  currently falls back to the slower, naive `find_path_single` API, which is
+  why the small board above took ~7.6 minutes. Fixing or bypassing that
+  dependency is the main remaining performance work.
+- The new router is a standalone script, not yet registered as a
+  `RoutingStrategy` in OrthoRoute's own `RoutingEngine`/`RoutingEngineFactory`
+  abstraction (which already has a `LEE_WAVEFRONT` strategy slot that would be
+  a natural home for this).
 
-By default OrthoRoute runs in **normal mode** — minimal log output, no iteration screenshots:
+## Relationship to upstream OrthoRoute
 
-| Behaviour | Normal mode (default) | Debug mode (`ORTHO_DEBUG=1`) |
-|---|---|---|
-| Log file level | `WARNING` only (~66 milestone lines/run) | `DEBUG` (full detail) |
-| Iteration screenshots | Disabled | Saved to `debug_output/` at 8× resolution |
-| Screenshot frequency | — | Every N iterations (`ORTHO_SCREENSHOT_FREQ`) |
-| Screenshot scale | — | 8× default (`ORTHO_SCREENSHOT_SCALE`) |
-
-**Enable debug mode before launching KiCad (PowerShell):**
-```powershell
-$env:ORTHO_DEBUG = '1'
-start kicad          # or however you launch KiCad
-```
-
-**Fine-tune screenshot output:**
-```powershell
-$env:ORTHO_DEBUG             = '1'   # master switch
-$env:ORTHO_SCREENSHOT_FREQ   = '5'   # screenshot every 5 iterations
-$env:ORTHO_SCREENSHOT_SCALE  = '4'   # 4× resolution instead of 8×
-```
-
-**Disable again:**
-```powershell
-Remove-Item Env:ORTHO_DEBUG
-```
-
-Log files are always written to `<plugin_dir>/logs/` regardless of mode.
-
-##  Contributing
-
-Please see [`docs/contributing.md`](docs/contributing.md) for guidelines.
-
-If something's not working or you just don't like it, first please complain. Complaining about free stuff will actually force me to fix it. I would especially like to hear from you if you think it sucks.
+This fork keeps OrthoRoute's KiCad plugin, Manhattan-lattice router, and
+backplane/BGA use case completely intact — nothing in
+`orthoroute/algorithms/manhattan/` or the plugin UI was changed. The new
+general-purpose router is an additional, independent algorithm module that
+happens to reuse the same GPU infrastructure (`cuda_provider.py`,
+`cuda_dijkstra.py`). If you need to route a huge regular backplane, upstream
+OrthoRoute (and its original README, further down this fork's history) is
+still the right tool. All credit for the original engine, the PathFinder GPU
+implementation, and the KiCad IPC integration goes to
+[bbenchoff/OrthoRoute](https://github.com/bbenchoff/OrthoRoute).
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## Acknowledgments
-
-- KiCad development team for the excellent IPC API
-- NVIDIA for CUDA/CuPy GPU acceleration support
-- The open-source PCB design community
-
-- **Issues**: [GitHub Issues](https://github.com/bbenchoff/OrthoRoute/issues)
-- **Discussions**: [GitHub Discussions](https://github.com/bbenchoff/OrthoRoute/discussions)
-- **Documentation**: [Project Wiki](https://github.com/bbenchoff/OrthoRoute/wiki)
-
----
+This project is licensed under the MIT License — see the [LICENSE](LICENSE)
+file for details, same as upstream.
